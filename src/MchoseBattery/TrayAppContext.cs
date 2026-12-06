@@ -10,6 +10,11 @@ internal sealed class TrayAppContext : ApplicationContext
     private const string RunKey = @"Software\Microsoft\Windows\CurrentVersion\Run";
     private const string RunValue = "MchoseBattery";
 
+    // Poll cadence while the mouse is asleep or disconnected. A sleeping mouse only
+    // wakes up when it is moved, so poll often enough to notice right away instead
+    // of waiting out the interval picked in the menu.
+    private const int DisconnectedPollMs = 10_000;
+
     private readonly AppSettings _settings;
     private readonly NotifyIcon _tray;
     private readonly ContextMenuStrip _menu;
@@ -22,6 +27,7 @@ internal sealed class TrayAppContext : ApplicationContext
     private bool _polling;
     private bool _lowBatteryNotified;
     private int _failures;
+    private bool _connected;
 
     public TrayAppContext()
     {
@@ -50,7 +56,7 @@ internal sealed class TrayAppContext : ApplicationContext
             {
                 _settings.PollSeconds = seconds;
                 _settings.Save();
-                _timer.Interval = seconds * 1000;
+                RestartPollTimer();
                 SyncIntervalMenu();
             };
             intervalItem.DropDownItems.Add(item);
@@ -104,9 +110,9 @@ internal sealed class TrayAppContext : ApplicationContext
         };
         _tray.BalloonTipClicked += (_, _) => Refresh();
 
-        _timer = new System.Windows.Forms.Timer { Interval = Math.Max(5, _settings.PollSeconds) * 1000 };
+        _timer = new System.Windows.Forms.Timer();
         _timer.Tick += (_, _) => Refresh();
-        _timer.Start();
+        RestartPollTimer();
 
         // Let the shell finish starting before the first HID query.
         var startupTimer = new System.Windows.Forms.Timer { Interval = 400 };
@@ -123,6 +129,7 @@ internal sealed class TrayAppContext : ApplicationContext
     {
         if (_polling) return;
         _polling = true;
+        var stopwatch = Stopwatch.StartNew();
         try
         {
             if (rediscover)
@@ -138,6 +145,7 @@ internal sealed class TrayAppContext : ApplicationContext
             {
                 _lastReading = reading;
                 _failures = 0;
+                _connected = true;
                 if (result.Device != null) RememberDevice(result.Device);
             }
             else
@@ -146,6 +154,7 @@ internal sealed class TrayAppContext : ApplicationContext
                 // as disconnected after several consecutive failures.
                 _failures++;
                 if (_failures >= 3) _lastReading = null;
+                _connected = false;
             }
             UpdateUi();
         }
@@ -157,7 +166,26 @@ internal sealed class TrayAppContext : ApplicationContext
         finally
         {
             _polling = false;
+            RestartPollTimer(stopwatch.Elapsed);
         }
+    }
+
+    /// <summary>
+    /// Restarts the poll countdown. While the mouse answers, polls follow the
+    /// interval chosen in the menu; while it is asleep or disconnected they repeat
+    /// every <see cref="DisconnectedPollMs"/> so the reading returns as soon as the
+    /// mouse is moved rather than after the rest of a long interval.
+    /// </summary>
+    private void RestartPollTimer(TimeSpan elapsed = default)
+    {
+        int pollMs = _settings.PollSeconds * 1000;
+        if (!_connected) pollMs = Math.Min(pollMs, DisconnectedPollMs);
+
+        // Querying a sleeping mouse blocks for seconds; count from the start of the
+        // probe so retries keep their cadence.
+        _timer.Stop();
+        _timer.Interval = Math.Max(1000, pollMs - (int)elapsed.TotalMilliseconds);
+        _timer.Start();
     }
 
     private void UpdateUi()
